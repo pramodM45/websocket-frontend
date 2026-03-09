@@ -1,6 +1,5 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:web_socket_channel/web_socket_channel.dart';
+import 'websocket_service.dart';
 
 void main() {
   runApp(const MyApp());
@@ -14,14 +13,28 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       title: 'WebSocket Tester',
       theme: ThemeData(
-        primarySwatch: Colors.blue,
+        useMaterial3: true,
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF00FF9D), // Emerald neon
+          brightness: Brightness.dark,
+        ),
+        appBarTheme: const AppBarTheme(
+          centerTitle: true,
+          elevation: 0,
+        ),
+        cardTheme: CardThemeData(
+          elevation: 2,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        ),
+        inputDecorationTheme: InputDecorationTheme(
+          border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+          filled: true,
+        ),
       ),
       home: const WebSocketTesterPage(),
     );
   }
 }
-
-enum ConnectionStatus { disconnected, connecting, connected }
 
 class WebSocketTesterPage extends StatefulWidget {
   const WebSocketTesterPage({super.key});
@@ -30,36 +43,47 @@ class WebSocketTesterPage extends StatefulWidget {
   State<WebSocketTesterPage> createState() => _WebSocketTesterPageState();
 }
 
-class _WebSocketTesterPageState extends State<WebSocketTesterPage> {
-  final _urlController = TextEditingController(
-    text: 'wss://echo.websocket.events',
-  );
-  final _paramsController = TextEditingController(
-    text: '{\n  "userId": "123",\n  "token": "abc"\n}',
-  );
-
-  WebSocketChannel? _channel;
-  ConnectionStatus _status = ConnectionStatus.disconnected;
-  final List<String> _messages = [];
+class _WebSocketTesterPageState extends State<WebSocketTesterPage> with WidgetsBindingObserver {
+  final _urlController = TextEditingController(text: 'wss://echo.websocket.events');
   final ScrollController _scrollController = ScrollController();
+  final WebSocketService _webSocketService = WebSocketService();
+
+  // List to store Key-Value pairs for Query Parameters
+  final List<MapEntry<TextEditingController, TextEditingController>> _queryParams = [];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // Add default Key-Value pair
+    _addQueryParamRow(key: 'userId', value: '123');
+    _addQueryParamRow(key: 'token', value: 'abc');
+
+    _webSocketService.addListener(_onServiceUpdate);
+  }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _webSocketService.removeListener(_onServiceUpdate);
     _urlController.dispose();
-    _paramsController.dispose();
-    _channel?.sink.close();
     _scrollController.dispose();
+    for (var pair in _queryParams) {
+      pair.key.dispose();
+      pair.value.dispose();
+    }
     super.dispose();
   }
 
-  void _addMessage(String message, {bool isError = false}) {
-    final timestamp = DateTime.now().toLocal().toString().split('.')[0];
-    final formattedMessage = '[$timestamp] ${isError ? "Error: " : ""}$message';
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _webSocketService.refreshConnection();
+    }
+  }
 
-    setState(() {
-      _messages.add(formattedMessage);
-    });
-
+  void _onServiceUpdate() {
+    setState(() {}); // Rebuild UI based on service state
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
@@ -71,114 +95,54 @@ class _WebSocketTesterPageState extends State<WebSocketTesterPage> {
     });
   }
 
-  void _connect() {
-    if (_status == ConnectionStatus.connected ||
-        _status == ConnectionStatus.connecting) {
-      return;
-    }
-
-    final baseUrl = _urlController.text.trim();
-    if (baseUrl.isEmpty) {
-      _addMessage('WebSocket URL cannot be empty', isError: true);
-      return;
-    }
-
-    final paramsText = _paramsController.text.trim();
-    String finalUrl = baseUrl;
-
-    if (paramsText.isNotEmpty) {
-      try {
-        final Map<String, dynamic> params = jsonDecode(paramsText);
-        if (params.isNotEmpty) {
-          final uri = Uri.parse(baseUrl);
-
-          // Merge existing query params with new ones from JSON
-          final Map<String, String> queryParams = Map.from(uri.queryParameters);
-          params.forEach((key, value) {
-            queryParams[key] = value.toString();
-          });
-
-          finalUrl = uri.replace(queryParameters: queryParams).toString();
-        }
-      } catch (e) {
-        _addMessage('Invalid JSON in Query Parameters: $e', isError: true);
-        return;
-      }
-    }
-
+  void _addQueryParamRow({String key = '', String value = ''}) {
     setState(() {
-      _status = ConnectionStatus.connecting;
+      _queryParams.add(MapEntry(
+        TextEditingController(text: key),
+        TextEditingController(text: value),
+      ));
     });
-    _addMessage('Connecting to $finalUrl...');
+  }
 
-    try {
-      final uri = Uri.parse(finalUrl);
-      if (uri.scheme != 'ws' && uri.scheme != 'wss') {
-        throw FormatException('URL must use ws or wss scheme');
-      }
+  void _removeQueryParamRow(int index) {
+    setState(() {
+      final pair = _queryParams.removeAt(index);
+      pair.key.dispose();
+      pair.value.dispose();
+    });
+  }
 
-      _channel = WebSocketChannel.connect(uri);
+  void _connect() {
+    final baseUrl = _urlController.text.trim();
+    final params = _queryParams
+        .where((pair) => pair.key.text.trim().isNotEmpty)
+        .map((pair) => MapEntry(pair.key.text.trim(), pair.value.text.trim()))
+        .toList();
 
-      _channel!.ready.then((_) {
-        setState(() {
-          _status = ConnectionStatus.connected;
-        });
-        _addMessage('Connected to $finalUrl');
-      }).catchError((e) {
-        _handleDisconnect('Connection failed: $e');
-      });
-
-      _channel!.stream.listen(
-        (message) {
-          _addMessage(message.toString());
-        },
-        onDone: () {
-          _handleDisconnect('Connection closed by server');
-        },
-        onError: (error) {
-          _handleDisconnect('WebSocket error: $error');
-        },
-      );
-    } catch (e) {
-      _handleDisconnect('Failed to initiate connection: $e');
-    }
+    _webSocketService.connect(baseUrl, params);
   }
 
   void _disconnect() {
-    if (_status == ConnectionStatus.disconnected) return;
-
-    _addMessage('Disconnecting...');
-    _channel?.sink.close();
-    _handleDisconnect('Disconnected manually');
-  }
-
-  void _handleDisconnect(String reason) {
-    if (_status != ConnectionStatus.disconnected) {
-      setState(() {
-        _status = ConnectionStatus.disconnected;
-        _channel = null;
-      });
-      _addMessage(reason, isError: reason.contains('error') || reason.contains('failed'));
-    }
+    _webSocketService.disconnect();
   }
 
   Color _getStatusColor() {
-    switch (_status) {
+    switch (_webSocketService.status) {
       case ConnectionStatus.disconnected:
-        return Colors.red;
+        return Colors.redAccent;
       case ConnectionStatus.connecting:
-        return Colors.orange;
+        return Colors.orangeAccent;
       case ConnectionStatus.connected:
-        return Colors.green;
+        return Colors.greenAccent;
     }
   }
 
   String _getStatusText() {
-    switch (_status) {
+    switch (_webSocketService.status) {
       case ConnectionStatus.disconnected:
         return 'Disconnected';
       case ConnectionStatus.connecting:
-        return 'Connecting';
+        return 'Connecting...';
       case ConnectionStatus.connected:
         return 'Connected';
     }
@@ -188,106 +152,205 @@ class _WebSocketTesterPageState extends State<WebSocketTesterPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('WebSocket Tester'),
+        title: const Text('WebSocket Tester 📡'),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.delete_sweep),
+            tooltip: 'Clear Console',
+            onPressed: () => _webSocketService.clearMessages(),
+          ),
+        ],
       ),
       body: Padding(
         padding: const EdgeInsets.all(16.0),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Row(
-              children: [
-                const Text(
-                  'Status: ',
-                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+            // Status Indicator
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+                child: Row(
+                  children: [
+                    const Text(
+                      'Status:',
+                      style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+                    ),
+                    const SizedBox(width: 12),
+                    Icon(
+                      Icons.circle,
+                      color: _getStatusColor(),
+                      size: 14,
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      _getStatusText(),
+                      style: TextStyle(
+                        fontSize: 16,
+                        color: _getStatusColor(),
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
                 ),
-                Icon(
-                  Icons.circle,
-                  color: _getStatusColor(),
-                  size: 16,
-                ),
-                const SizedBox(width: 8),
-                Text(
-                  _getStatusText(),
-                  style: const TextStyle(fontSize: 16),
-                ),
-              ],
+              ),
             ),
             const SizedBox(height: 16),
+
+            // URL Input
             TextField(
               controller: _urlController,
               decoration: const InputDecoration(
                 labelText: 'WebSocket URL',
-                border: OutlineInputBorder(),
                 hintText: 'wss://example.com/dev',
+                prefixIcon: Icon(Icons.link),
               ),
             ),
             const SizedBox(height: 16),
-            TextField(
-              controller: _paramsController,
-              maxLines: 5,
-              decoration: const InputDecoration(
-                labelText: 'Query Parameters JSON',
-                border: OutlineInputBorder(),
-                hintText: '{\n  "userId": "123",\n  "token": "abc"\n}',
+
+            // Query Parameters (Key-Value)
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(12.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Text(
+                          'Query Parameters',
+                          style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                        TextButton.icon(
+                          onPressed: _addQueryParamRow,
+                          icon: const Icon(Icons.add),
+                          label: const Text('Add Row'),
+                        ),
+                      ],
+                    ),
+                    const Divider(),
+                    if (_queryParams.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8.0),
+                        child: Text('No parameters added.', style: TextStyle(color: Colors.grey)),
+                      ),
+                    ..._queryParams.asMap().entries.map((entry) {
+                      final index = entry.key;
+                      final pair = entry.value;
+                      return Padding(
+                        padding: const EdgeInsets.only(bottom: 8.0),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              flex: 2,
+                              child: TextField(
+                                controller: pair.key,
+                                decoration: const InputDecoration(
+                                  hintText: 'Key',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              flex: 3,
+                              child: TextField(
+                                controller: pair.value,
+                                decoration: const InputDecoration(
+                                  hintText: 'Value',
+                                  isDense: true,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.remove_circle_outline, color: Colors.redAccent),
+                              onPressed: () => _removeQueryParamRow(index),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  ],
+                ),
               ),
             ),
             const SizedBox(height: 16),
+
+            // Action Buttons
             Row(
               children: [
-                ElevatedButton(
-                  onPressed: _status == ConnectionStatus.disconnected
-                      ? _connect
-                      : null,
-                  child: const Text('Connect'),
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: _webSocketService.status == ConnectionStatus.disconnected
+                        ? _connect
+                        : null,
+                    icon: const Icon(Icons.power),
+                    label: const Text('Connect', style: TextStyle(fontSize: 16)),
+                    style: ElevatedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      backgroundColor: Colors.green.shade800,
+                      foregroundColor: Colors.white,
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 16),
-                ElevatedButton(
-                  onPressed: _status != ConnectionStatus.disconnected
-                      ? _disconnect
-                      : null,
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.red.shade100,
+                Expanded(
+                  child: ElevatedButton.icon(
+                    onPressed: _webSocketService.status != ConnectionStatus.disconnected
+                        ? _disconnect
+                        : null,
+                    icon: const Icon(Icons.power_off),
+                    label: const Text('Disconnect', style: TextStyle(fontSize: 16)),
+                    style: ElevatedButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      backgroundColor: Colors.red.shade800,
+                      foregroundColor: Colors.white,
+                    ),
                   ),
-                  child: const Text('Disconnect'),
-                ),
-                const Spacer(),
-                ElevatedButton(
-                  onPressed: () {
-                    setState(() {
-                      _messages.clear();
-                    });
-                  },
-                  child: const Text('Clear Console'),
                 ),
               ],
             ),
             const SizedBox(height: 24),
+
+            // Message Console
             const Text(
-              'Messages',
+              'Console Log 📝',
               style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
             ),
-            const Divider(),
+            const SizedBox(height: 8),
             Expanded(
               child: Container(
                 decoration: BoxDecoration(
-                  border: Border.all(color: Colors.grey.shade300),
-                  borderRadius: BorderRadius.circular(4),
+                  color: Colors.black12,
+                  border: Border.all(color: Colors.white24),
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: ListView.builder(
                   controller: _scrollController,
-                  padding: const EdgeInsets.all(8),
-                  itemCount: _messages.length,
+                  padding: const EdgeInsets.all(12),
+                  itemCount: _webSocketService.messages.length,
                   itemBuilder: (context, index) {
-                    final msg = _messages[index];
-                    final isError = msg.contains('Error:') || msg.contains('failed') || msg.contains('error');
+                    final msg = _webSocketService.messages[index];
+                    final timeStr = msg.timestamp.toIso8601String().split('T')[1].split('.')[0];
                     return Padding(
-                      padding: const EdgeInsets.only(bottom: 4.0),
-                      child: Text(
-                        msg,
-                        style: TextStyle(
-                          fontFamily: 'monospace',
-                          color: isError ? Colors.red : Colors.black87,
+                      padding: const EdgeInsets.only(bottom: 6.0),
+                      child: RichText(
+                        text: TextSpan(
+                          style: const TextStyle(fontFamily: 'monospace', fontSize: 13),
+                          children: [
+                            TextSpan(
+                              text: '[$timeStr] ',
+                              style: const TextStyle(color: Colors.grey),
+                            ),
+                            TextSpan(
+                              text: msg.text,
+                              style: TextStyle(
+                                color: msg.isError ? Colors.redAccent : Colors.white70,
+                                fontWeight: msg.isError ? FontWeight.bold : FontWeight.normal,
+                              ),
+                            ),
+                          ],
                         ),
                       ),
                     );
